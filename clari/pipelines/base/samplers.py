@@ -82,7 +82,7 @@ class Sampler(ABC):
             gt = self.alpha * (1 - t) / (t + 0.01)
         else:
             raise ValueError(f"Unknown stochasticity: {self.stochasticity}")
-        gt = bcast_right(gt, x)
+        gt = bcast_right(gt, x).expand_as(x).clone()
         gt[..., :3, :] = 0.0
         return gt
 

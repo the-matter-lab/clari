@@ -1,5 +1,6 @@
 import dataclasses
 import itertools
+import warnings
 from collections import defaultdict
 from functools import cached_property
 
@@ -18,6 +19,7 @@ from gemmi import UnitCell, cif
 from pymatgen.core import Species, Structure
 from rdkit import Chem
 from scipy.optimize import linear_sum_assignment
+from scipy.sparse.csgraph import connected_components, shortest_path
 from torch import Tensor
 from torch.nn.utils.rnn import pad_sequence
 
@@ -328,7 +330,8 @@ class Crystal:
             atom_feats=None,  # for safety
             body_ids=body_ids,
             asu_ids=asu_ids,
-            bonds=None,
+            # H atoms are terminal, so heavy-atom graph distances are unchanged
+            bonds=None if self.bonds is None else self.bonds[keep][:, keep],
         )
 
     def show(self, lattice: bool = True, wrap: str = "none", **kwargs):
@@ -364,7 +367,7 @@ class Crystal:
             pbc=True,
         )
 
-    def to_cif(self, as_string=True, write_bonds=True) -> cif.Block | str:
+    def to_cif(self, as_string=True) -> cif.Block | str:
         assert not self.batched
         lattice = self.lattice.detach().cpu().numpy()
         a, b, c = map(np.linalg.norm, lattice)
@@ -397,7 +400,7 @@ class Crystal:
 
         block = st.make_cif_block()
         block.name = self.csd_id
-        if write_bonds and self.bonds is not None:
+        if self.bonds is not None:
             bonds = self.bonds.detach().cpu()
             src, dst = torch.nonzero(torch.triu(bonds > 0, diagonal=1), as_tuple=True)
             if src.numel() > 0:
@@ -438,10 +441,42 @@ class Crystal:
         )
         num_atoms = len(atom_nums)
         atom_charges = torch.zeros(num_atoms, dtype=torch.long)
-        atom_feats = torch.zeros((num_atoms, 0), dtype=torch.float32)
-        body_ids = torch.zeros(num_atoms, dtype=torch.long)
         asu_ids = torch.zeros(num_atoms, dtype=torch.long)
-        bonds = torch.zeros((num_atoms, num_atoms), dtype=torch.long)
+
+        # Bonds come from the _geom_bond loop written by to_cif; molecules (body_ids) are its
+        # connected components. Never inferred from distances: overlapping molecules must stay apart.
+        idx = {label: i for i, label in enumerate(b.find_loop("_atom_site_label"))}
+        bond_types = {v: k for k, v in CIF_BOND_TYPES.items()}
+        u_labels = list(b.find_loop("_geom_bond_atom_site_label_1"))
+        v_labels = list(b.find_loop("_geom_bond_atom_site_label_2"))
+        t_labels = list(b.find_loop("_geom_bond_type")) or ["?"] * len(u_labels)
+        if not u_labels:
+            warnings.warn(
+                "CIF has no _geom_bond loop: the whole cell is treated as one molecule, so "
+                "intermolecular clash checks will find nothing.",
+                UserWarning,
+                stacklevel=2,
+            )
+        src = [idx[u] for u in u_labels]
+        dst = [idx[v] for v in v_labels]
+        adj = np.zeros((num_atoms, num_atoms), dtype=bool)
+        adj[src, dst] = adj[dst, src] = True
+        body_ids = (
+            torch.from_numpy(connected_components(adj, directed=False)[1]).long()
+            if src
+            else torch.zeros(num_atoms, dtype=torch.long)
+        )
+
+        # Same encoding as featurize() + from_rdmol() (see the `bonds` field), without featurize's
+        # cost: bond type if bonded, -hops for 2..16 hops, -16 if farther, -17 across molecules.
+        hops = torch.from_numpy(shortest_path(adj, directed=False, unweighted=True))
+        bonds = torch.where((hops >= 2) & (hops <= 16), -hops, -16.0).long()
+        bonds.fill_diagonal_(0)
+        bonds[src, dst] = bonds[dst, src] = torch.tensor(
+            [bond_types.get(t, 5) for t in t_labels], dtype=torch.long
+        )
+        bonds = torch.where(body_ids.unsqueeze(-1) == body_ids, bonds, -17)
+        atom_feats = torch.zeros((num_atoms, 0), dtype=torch.float32)  # needs charges; CIFs lack them
         csd_id = b.name if b.name else "unknown"
         x = cls.pack_to_x(lattice, coords)
         return cls(

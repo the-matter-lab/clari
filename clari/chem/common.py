@@ -1,5 +1,6 @@
 import contextlib
 import pathlib
+import warnings
 
 import polars as pl
 import torch
@@ -62,6 +63,15 @@ def element_radii(z, rtype):
     if isinstance(z, int):
         r = radii[z].item()
     else:
+        warnings.warn(
+            "element_radii() rounds radii down to whole angstroms when given a tensor. This is a "
+            "known bug, but we are keeping it for reproducibility and backward compatibility. "
+            "Within this code base, this affects the data processing clash filter, model features, "
+            "and clash term of the auxiliary loss. Evaluation metrics and figures in the paper "
+            "were computed with the correct radii since they used the if-branch.",
+            UserWarning,
+            stacklevel=1,
+        )
         r = radii.to(z)[z]
     return r
 
