@@ -2,6 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #     "clari",
+#     "huggingface-hub>=1.31.0",
 #     "marimo",
 #     "py3dmol",
 #     "anywidget",
@@ -22,7 +23,8 @@ app = marimo.App(
 
 @app.cell(hide_code=True)
 def _():
-    import subprocess, sys
+    import subprocess
+    import sys
 
     subprocess.run(
         [
@@ -31,6 +33,7 @@ def _():
             "pip",
             "install",
             "clari",
+            "huggingface-hub>=1.31.0",
             "py3dmol",
             "anywidget",
             "traitlets",
@@ -39,11 +42,12 @@ def _():
         check=True,
     )
     deps_ready = True
-    return
+    return (deps_ready,)
 
 
 @app.cell
-def _():
+def _(deps_ready):
+    assert deps_ready
     import base64
     import io
     import zipfile
