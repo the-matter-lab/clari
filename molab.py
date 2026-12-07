@@ -23,24 +23,110 @@ app = marimo.App(
 
 @app.cell(hide_code=True)
 def _():
+    import importlib
+    import importlib.metadata
+    import importlib.util
+    import shutil
     import subprocess
     import sys
+    from pathlib import Path
 
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "install",
-            "clari",
-            "huggingface-hub>=1.31.0",
-            "py3dmol",
-            "anywidget",
-            "traitlets",
-            "rdkit",
-        ],
-        check=True,
+    # Match system transformers' huggingface-hub requirement when present (e.g. molab
+    # preinstalls transformers in /usr/local while notebook packages live in /tmp/uv-venv;
+    # lightning -> torchmetrics eagerly imports transformers, which needs
+    # huggingface_hub.utils.httpx from huggingface-hub>=1.31.0 / 2.x).
+    _hf_req = "huggingface-hub>=1.31.0"
+    _has_transformers = importlib.util.find_spec("transformers") is not None
+    if _has_transformers:
+        try:
+            for _r in importlib.metadata.requires("transformers") or ():
+                if _r.lower().startswith("huggingface-hub") and ";" not in _r:
+                    _hf_req = _r
+                    break
+        except importlib.metadata.PackageNotFoundError:
+            pass
+
+    _need_install = any(
+        importlib.util.find_spec(_m) is None
+        for _m in ("clari", "py3Dmol", "anywidget", "traitlets", "rdkit")
     )
+    _hf_needs_upgrade = False
+    if _has_transformers:
+        try:
+            from packaging.requirements import Requirement
+
+            _hf_ver = importlib.metadata.version("huggingface-hub")
+            if not Requirement(_hf_req).specifier.contains(_hf_ver, prereleases=True):
+                _hf_needs_upgrade = True
+        except Exception:
+            _hf_needs_upgrade = True
+        if not _hf_needs_upgrade:
+            try:
+                from huggingface_hub.utils import httpx as _httpx  # noqa: F401
+            except ImportError:
+                _hf_needs_upgrade = True
+
+    if _need_install or _hf_needs_upgrade:
+        # Target the first venv site-packages on sys.path (e.g. /tmp/uv-venv on molab),
+        # since sys.executable can point at /usr/local/bin/python and miss /tmp/uv-venv.
+        _target_py = sys.executable
+        for _p in sys.path:
+            _sp = Path(_p)
+            if _sp.name == "site-packages" and len(_sp.parents) >= 3:
+                _cand = _sp.parents[2] / "bin" / "python"
+                if _cand.exists():
+                    _target_py = str(_cand)
+                    break
+
+        _pkgs = (
+            [
+                "clari",
+                _hf_req,
+                "py3dmol",
+                "anywidget",
+                "traitlets",
+                "rdkit",
+            ]
+            if _need_install
+            else [_hf_req]
+        )
+        if shutil.which("uv"):
+            _cmd = ["uv", "pip", "install", "--python", _target_py]
+            if _hf_needs_upgrade:
+                _cmd += [
+                    "--upgrade-package",
+                    "huggingface-hub",
+                    "--reinstall-package",
+                    "huggingface-hub",
+                ]
+            subprocess.run(_cmd + _pkgs, check=True)
+        else:
+            if _need_install:
+                subprocess.run([_target_py, "-m", "pip", "install", *_pkgs], check=True)
+            if _hf_needs_upgrade:
+                subprocess.run(
+                    [
+                        _target_py,
+                        "-m",
+                        "pip",
+                        "install",
+                        "--upgrade",
+                        "--upgrade-strategy",
+                        "only-if-needed",
+                        "--force-reinstall",
+                        _hf_req,
+                    ],
+                    check=True,
+                )
+
+        # Evict any pre-upgrade huggingface_hub / transformers modules from sys.modules.
+        for _mod in list(sys.modules):
+            if _mod in ("huggingface_hub", "transformers") or _mod.startswith(
+                ("huggingface_hub.", "transformers.")
+            ):
+                sys.modules.pop(_mod, None)
+        importlib.invalidate_caches()
+
     deps_ready = True
     return (deps_ready,)
 
